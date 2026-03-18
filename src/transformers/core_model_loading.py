@@ -1219,6 +1219,11 @@ def convert_and_load_state_dict_in_model(
 
             if future_or_tensor is None:
                 param_device = get_device(device_map, renamed_key, valid_torch_device=True)
+                if needs_quantization:
+                    # On-the-fly quantization expects tensors on CPU so the quantizer can process
+                    # them before GPU placement. Materializing directly to GPU at full precision
+                    # causes OOM on memory-constrained GPUs (see #43032).
+                    param_device = "cpu"
                 future_or_tensor = spawn_materialize(thread_pool, tensor, param_device, _dtype)
 
             mapping.add_tensor(renamed_key, original_key, source_pattern, future_or_tensor)

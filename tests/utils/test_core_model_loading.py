@@ -13,6 +13,7 @@
 # limitations under the License.
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -22,6 +23,7 @@ from transformers.conversion_mapping import get_checkpoint_conversion_mapping, r
 from transformers.core_model_loading import (
     Chunk,
     Concatenate,
+    ConversionOps,
     ErnieFuseAndSplitTextVisionExperts,
     MergeModulelist,
     PermuteForRope,
@@ -753,6 +755,109 @@ class TestConversionMapping(unittest.TestCase):
         )
 
         self.assertEqual(len(get_checkpoint_conversion_mapping("foobarbaz")), 2)
+
+
+class DummyLinearModel(nn.Module):
+    """Simple model with linear layers for testing quantizer device placement."""
+
+    base_model_prefix = "model"
+
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.linear1 = nn.Linear(4, 4, bias=False)
+        self.model.linear2 = nn.Linear(4, 4, bias=False)
+        self.model.norm = nn.LayerNorm(4)
+        self.config = PretrainedConfig()
+
+
+class NoOpQuantizeOps(ConversionOps):
+    """A no-op quantization operation for testing purposes."""
+
+    def convert(self, input_dict, source_patterns, target_patterns, **kwargs):
+        # Just pass through - we only care about device placement, not actual quantization
+        return input_dict
+
+    @property
+    def reverse_op(self):
+        raise NotImplementedError
+
+
+class MockQuantizer:
+    """Mock quantizer that simulates on-the-fly (non-pre-quantized) BnB-style quantization."""
+
+    def __init__(self, quantize_param_names):
+        self.pre_quantized = False
+        self._quantize_param_names = quantize_param_names
+
+    def param_needs_quantization(self, model, param_name):
+        return any(name in param_name for name in self._quantize_param_names)
+
+    def get_quantize_ops(self):
+        return NoOpQuantizeOps()
+
+
+class TestQuantizerDevicePlacement(unittest.TestCase):
+    """Tests that on-the-fly quantization loads tensors to CPU, not directly to GPU.
+
+    Regression test for https://github.com/huggingface/transformers/issues/43032
+    The core_model_loading system must materialize tensors to CPU when they need
+    on-the-fly quantization, so the quantizer can process them before GPU placement.
+    Materializing directly to GPU at full precision causes OOM on memory-constrained GPUs.
+    """
+
+    def test_quantized_params_materialized_to_cpu_not_gpu(self):
+        """When a quantizer marks params for quantization, spawn_materialize should
+        receive device='cpu' for those params, not the GPU device from device_map."""
+        model = DummyLinearModel()
+        state_dict = {k: v.clone() for k, v in model.state_dict().items()}
+
+        # Quantizer that wants to quantize the linear layers but not the norm
+        quantizer = MockQuantizer(quantize_param_names=["linear1", "linear2"])
+
+        load_config = LoadStateDictConfig(
+            device_map={"": "cuda:0"},
+            hf_quantizer=quantizer,
+        )
+
+        # Track what device args are passed to spawn_materialize
+        materialize_calls = {}
+        original_spawn_materialize = __import__(
+            "transformers.core_model_loading", fromlist=["spawn_materialize"]
+        ).spawn_materialize
+
+        def tracking_spawn_materialize(thread_pool, tensor, device=None, dtype=None):
+            # We need to identify which key this is for. We'll use the tensor id
+            # since each tensor in the state dict is unique
+            materialize_calls[id(tensor)] = device
+            # Always materialize to CPU to avoid needing a GPU for the test
+            return original_spawn_materialize(thread_pool, tensor, "cpu", dtype)
+
+        # Map tensor ids to their keys
+        tensor_id_to_key = {id(v): k for k, v in state_dict.items()}
+
+        with patch("transformers.core_model_loading.spawn_materialize", side_effect=tracking_spawn_materialize):
+            convert_and_load_state_dict_in_model(model, state_dict, load_config, tp_plan=None)
+
+        # Now verify the device args
+        for tensor_id, device_arg in materialize_calls.items():
+            key = tensor_id_to_key.get(tensor_id, "<unknown>")
+            if quantizer.param_needs_quantization(model, key):
+                self.assertEqual(
+                    device_arg,
+                    "cpu",
+                    f"Parameter '{key}' needs quantization but was materialized to '{device_arg}' "
+                    f"instead of 'cpu'. This causes OOM when loading large models with on-the-fly "
+                    f"quantization (issue #43032).",
+                )
+            else:
+                # Non-quantized params (like norms) should go directly to their target device
+                self.assertEqual(
+                    device_arg,
+                    "cuda:0",
+                    f"Parameter '{key}' does NOT need quantization but was materialized to "
+                    f"'{device_arg}' instead of 'cuda:0'.",
+                )
 
 
 if __name__ == "__main__":
